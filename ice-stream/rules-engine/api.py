@@ -1,6 +1,9 @@
 import asyncio
 import json
 import threading
+import time
+import traceback
+from collections import Counter
 from contextlib import asynccontextmanager
 
 from confluent_kafka import Consumer
@@ -11,6 +14,7 @@ import incidents
 
 clients: set = set()
 current = {"state": "CLOSED", "error_rate": 0.0}
+_cache = {"at": 0, "data": None}
 
 
 async def broadcast(message: dict):
@@ -74,6 +78,39 @@ def health():
 @app.get("/incidents")
 def get_incidents():
     return incidents.list_incidents()
+
+
+def _read(name, column):
+    """Returns (values, snapshot_count, error_text)."""
+    try:
+        from iceberg_tools.common import get_catalog
+        t = get_catalog().load_table(name)
+        values = t.scan(selected_fields=(column,)).to_arrow().column(column).to_pylist()
+        return values, len(t.snapshots()), None
+    except Exception as exc:
+        traceback.print_exc()
+        return None, None, f"{type(exc).__name__}: {str(exc)[:250]}"
+
+
+@app.get("/stats")
+def stats():
+    if _cache["data"] and time.time() - _cache["at"] < 10:
+        return _cache["data"]
+    out = {"tables": {}, "dlq_reasons": [], "errors": {}}
+    for key, name, col in [
+        ("raw", "ecommerce.checkout_raw", "order_id"),
+        ("clean", "ecommerce.checkout_events", "order_id"),
+        ("dlq", "ecommerce.checkout_dlq", "error_reason"),
+    ]:
+        values, snaps, err = _read(name, col)
+        out["tables"][key] = {"rows": None if values is None else len(values), "snapshots": snaps}
+        if err:
+            out["errors"][key] = err
+        if key == "dlq" and values:
+            counts = Counter(str(v or "unknown").split(",")[0] for v in values)
+            out["dlq_reasons"] = [{"reason": r, "count": c} for r, c in counts.most_common(6)]
+    _cache.update(at=time.time(), data=out)
+    return out
 
 
 @app.websocket("/ws")
